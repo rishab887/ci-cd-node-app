@@ -1,0 +1,134 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, master, develop ]
+  pull_request:
+    branches: [ main, master ]
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  # Testing Stage
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Run health check
+        run: |
+          npm start &
+          sleep 3
+          RESPONSE=$(curl -s http://localhost:3000/health)
+          echo "Health check response: $RESPONSE"
+          if echo "$RESPONSE" | grep -q "Server is running"; then
+            echo "✓ Health endpoint working"
+            exit 0
+          else
+            echo "✗ Health endpoint failed"
+            exit 1
+          fi
+        timeout-minutes: 1
+
+  # Build Docker Image
+  build:
+    name: Build Docker Image
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix={{branch}}-
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Deployment Preparation
+  deploy-prep:
+    name: Prepare for Deployment
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Generate deployment summary
+        run: |
+          echo "=== Deployment Ready ===" > deployment-summary.txt
+          echo "Repository: ${{ github.repository }}" >> deployment-summary.txt
+          echo "Commit: ${{ github.sha }}" >> deployment-summary.txt
+          echo "Branch: ${{ github.ref_name }}" >> deployment-summary.txt
+          echo "Image Tag: ${{ needs.build.outputs.image-tag }}" >> deployment-summary.txt
+          echo "Timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> deployment-summary.txt
+          cat deployment-summary.txt
+      
+      - name: Upload deployment artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-summary
+          path: deployment-summary.txt
+          retention-days: 30
+
+  # Final Status
+  pipeline-status:
+    name: Pipeline Status
+    needs: [test, build, deploy-prep]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check pipeline status
+        run: |
+          if [ "${{ needs.test.result }}" == "success" ] && \
+             [ "${{ needs.build.result }}" == "success" ] && \
+             [ "${{ needs.deploy-prep.result }}" == "success" ]; then
+            echo "✅ All pipeline stages completed successfully!"
+            exit 0
+          else
+            echo "❌ Pipeline failed in one or more stages"
+            exit 1
+          fi
